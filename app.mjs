@@ -52,6 +52,23 @@ const PROVIDERS = [
   },
 ];
 
+// Extra slots for any other OpenAI-compatible free API the owner adds later:
+// CUSTOM_1_NAME / CUSTOM_1_URL / CUSTOM_1_KEY / CUSTOM_1_MODEL ... up to CUSTOM_10_*
+// They join the same fallback chain and the same limit dashboard.
+for (let i = 1; i <= 10; i++) {
+  const key = process.env[`CUSTOM_${i}_KEY`] || "";
+  const url = process.env[`CUSTOM_${i}_URL`] || "";
+  const model = process.env[`CUSTOM_${i}_MODEL`] || "";
+  if (key && url && model) {
+    PROVIDERS.push({
+      name: (process.env[`CUSTOM_${i}_NAME`] || `custom-${i}`).toLowerCase(),
+      key,
+      url,
+      models: [model],
+    });
+  }
+}
+
 const WHISPER_URL =
   process.env.GROQ_TRANSCRIBE_URL ||
   "https://api.groq.com/openai/v1/audio/transcriptions";
@@ -268,9 +285,7 @@ async function chatCompletions(req, res) {
     return send(res, 400, { error: { message: "messages[] is required" } });
   }
   // Optional pin: model "gemini" | "groq" | "openrouter" forces that provider.
-  const pin = ["gemini", "groq", "openrouter"].includes(payload.model)
-    ? payload.model
-    : null;
+  const pin = PROVIDERS.some((p) => p.name === payload.model) ? payload.model : null;
   const attempts = [];
   for (const provider of PROVIDERS) {
     if (pin && provider.name !== pin) continue;

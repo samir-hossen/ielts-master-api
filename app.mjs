@@ -7,6 +7,25 @@ import crypto from "node:crypto";
 const PORT = Number(process.env.PORT || 4000);
 const MASTER_KEY = process.env.MASTER_API_KEY || "";
 
+// Dollar-safety: only free-tier model names may ever be called, even if an
+// env var is changed by mistake. Anything else falls back to the free default.
+function freeModel(candidate, fallback, allowed) {
+  return candidate && allowed.some((re) => re.test(candidate)) ? candidate : fallback;
+}
+const GEMINI_MODELS = [
+  freeModel(process.env.GEMINI_MODEL, "gemini-3.5-flash-lite", [/flash-lite/i, /^gemma-/i]),
+  freeModel(process.env.GEMINI_FALLBACK_MODEL, "gemma-4-31b-it", [/^gemma-/i, /flash-lite/i]),
+];
+const GROQ_MODEL = freeModel(process.env.GROQ_MODEL, "openai/gpt-oss-120b", [
+  /gpt-oss/i,
+  /qwen/i,
+  /llama/i,
+]);
+const OPENROUTER_MODEL = freeModel(process.env.OPENROUTER_MODEL, "openrouter/free", [
+  /^openrouter\/free$/,
+  /:free$/,
+]);
+
 const PROVIDERS = [
   {
     name: "gemini",
@@ -14,16 +33,13 @@ const PROVIDERS = [
     url:
       process.env.GEMINI_CHAT_URL ||
       "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-    models: [
-      process.env.GEMINI_MODEL || "gemini-3.5-flash-lite",
-      process.env.GEMINI_FALLBACK_MODEL || "gemma-4-31b-it",
-    ],
+    models: GEMINI_MODELS,
   },
   {
     name: "groq",
     key: process.env.GROQ_API_KEY || "",
     url: process.env.GROQ_CHAT_URL || "https://api.groq.com/openai/v1/chat/completions",
-    models: [process.env.GROQ_MODEL || "openai/gpt-oss-120b"],
+    models: [GROQ_MODEL],
   },
   {
     name: "openrouter",
@@ -31,7 +47,7 @@ const PROVIDERS = [
     url:
       process.env.OPENROUTER_CHAT_URL ||
       "https://openrouter.ai/api/v1/chat/completions",
-    models: [process.env.OPENROUTER_MODEL || "openrouter/free"],
+    models: [OPENROUTER_MODEL],
     extraHeaders: { "X-Title": "IELTS Master Gateway" },
   },
 ];
@@ -158,7 +174,7 @@ const hits = new Map();
 function rateLimited(ip) {
   const now = Date.now();
   const windowMs = 60_000;
-  const max = Number(process.env.RATE_LIMIT_PER_MIN || 60);
+  const max = Number(process.env.RATE_LIMIT_PER_MIN || 30);
   const arr = (hits.get(ip) || []).filter((t) => now - t < windowMs);
   arr.push(now);
   hits.set(ip, arr);
@@ -218,7 +234,13 @@ async function callProvider(provider, model, payload) {
         Authorization: `Bearer ${provider.key}`,
         ...(provider.extraHeaders || {}),
       },
-      body: JSON.stringify({ ...payload, model, stream: false }),
+      body: JSON.stringify({
+        ...payload,
+        model,
+        stream: false,
+        // Cap answer length so one request can never eat a big chunk of quota.
+        max_tokens: Math.min(Number(payload.max_tokens || 1200), 2000),
+      }),
     });
     const text = await r.text();
     let json = null;

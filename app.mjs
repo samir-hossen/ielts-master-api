@@ -360,6 +360,52 @@ async function transcriptions(req, res) {
   res.end(text);
 }
 
+// Text-to-speech: model "ielts-voice" -> Groq Orpheus (free tier, WAV out,
+// input capped at 200 chars by Groq, so clients sentence-chunk).
+const TTS_URL =
+  process.env.GROQ_TTS_URL || "https://api.groq.com/openai/v1/audio/speech";
+const TTS_MODEL = process.env.GROQ_TTS_MODEL || "canopylabs/orpheus-v1-english";
+const TTS_VOICE = process.env.GROQ_TTS_VOICE || "diana";
+
+async function speech(req, res) {
+  const groq = PROVIDERS.find((p) => p.name === "groq");
+  if (!groq?.key) {
+    return send(res, 503, { error: { message: "Groq key is not set (needed for voice)" } });
+  }
+  const raw = await readBody(req, 64 * 1024);
+  const body = JSON.parse(raw.toString("utf8") || "{}");
+  const input = String(body.input || "").slice(0, 200);
+  if (!input) return send(res, 400, { error: { message: "input is required" } });
+  const r = await fetch(TTS_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${groq.key}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      model: TTS_MODEL,
+      voice: body.voice || TTS_VOICE,
+      input,
+      response_format: "wav",
+    }),
+  });
+  record("groq", r.status, Object.fromEntries(r.headers.entries()));
+  if (!r.ok) {
+    const text = await r.text();
+    return send(res, r.status, {
+      error: { message: `Groq TTS failed (${r.status}): ${text.slice(0, 300)}` },
+    });
+  }
+  const audio = Buffer.from(await r.arrayBuffer());
+  res.writeHead(200, {
+    "Content-Type": "audio/wav",
+    "Content-Length": audio.length,
+    "Access-Control-Allow-Origin": "*",
+    "X-Gateway-Provider": "groq-orpheus",
+  });
+  res.end(audio);
+}
+
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
   try {
@@ -376,7 +422,7 @@ const server = http.createServer(async (req, res) => {
         providers_configured: Object.fromEntries(
           PROVIDERS.map((p) => [p.name, Boolean(p.key)])
         ),
-        models: ["ielts-brain", "ielts-ears"],
+        models: ["ielts-brain", "ielts-ears", "ielts-voice"],
       });
     }
     const ip = req.headers["x-forwarded-for"]?.split(",")[0] || req.socket.remoteAddress;
@@ -398,6 +444,7 @@ const server = http.createServer(async (req, res) => {
         data: [
           { id: "ielts-brain", object: "model", owned_by: "master-gateway" },
           { id: "ielts-ears", object: "model", owned_by: "master-gateway" },
+          { id: "ielts-voice", object: "model", owned_by: "master-gateway" },
         ],
       });
     }
@@ -406,6 +453,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "POST" && url.pathname === "/v1/audio/transcriptions") {
       return await transcriptions(req, res);
+    }
+    if (req.method === "POST" && url.pathname === "/v1/audio/speech") {
+      return await speech(req, res);
     }
     return send(res, 404, { error: { message: "Not found" } });
   } catch (e) {

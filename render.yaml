@@ -1,0 +1,24 @@
+services:
+  - type: web
+    name: ielts-master-api
+    runtime: node
+    plan: free
+    region: singapore
+    branch: main
+    buildCommand: echo "no dependencies to install"
+    startCommand: node app.mjs
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      # Render generates the master key itself; read it in the dashboard
+      # under Environment. It is never stored in git.
+      - key: MASTER_API_KEY
+        generateValue: true
+      # sync: false = Render asks for these once at setup, never in git.
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false

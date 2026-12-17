@@ -461,10 +461,30 @@ async function speech(req, res) {
     });
     return res.end(audio);
   }
+  // 3) Google Translate voice fallback (free, natural pace, mp3)
+  try {
+    const q = encodeURIComponent(input.slice(0, 200));
+    const r = await fetch(
+      `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=en-GB&q=${q}`,
+      { headers: { "User-Agent": "Mozilla/5.0" } }
+    );
+    if (r.ok) {
+      const mp3 = Buffer.from(await r.arrayBuffer());
+      if (mp3.length > 1000) {
+        res.writeHead(200, {
+          "Content-Type": "audio/mpeg",
+          "Content-Length": mp3.length,
+          "Access-Control-Allow-Origin": "*",
+          "X-Gateway-Provider": "google-tts",
+        });
+        return res.end(mp3);
+      }
+    }
+  } catch {}
   return send(res, 502, {
     error: {
       message:
-        "Voice failed on Groq and Gemini. Groq Orpheus may need terms acceptance at console.groq.com.",
+        "Voice failed on Groq, Gemini and Google. Groq Orpheus may need terms acceptance at console.groq.com.",
     },
   });
 }

@@ -41,6 +41,118 @@ const WHISPER_URL =
   "https://api.groq.com/openai/v1/audio/transcriptions";
 const WHISPER_MODEL = process.env.GROQ_WHISPER_MODEL || "whisper-large-v3-turbo";
 
+// ---- usage stats for the limit dashboard (in-memory; resets when the
+// free Render service sleeps/redeploys, so treat counts as "since wake") ----
+const stats = {
+  started_at: new Date().toISOString(),
+  day: new Date().toISOString().slice(0, 10),
+  providers: Object.fromEntries(
+    PROVIDERS.map((p) => [
+      p.name,
+      { today: 0, success: 0, failed: 0, last_status: null, last_at: null, rate_headers: {} },
+    ])
+  ),
+};
+function record(providerName, status, headers = {}) {
+  const today = new Date().toISOString().slice(0, 10);
+  if (stats.day !== today) {
+    stats.day = today;
+    for (const s of Object.values(stats.providers)) s.today = 0;
+  }
+  const s = stats.providers[providerName];
+  if (!s) return;
+  s.today += 1;
+  if (status >= 200 && status < 300) s.success += 1;
+  else s.failed += 1;
+  s.last_status = status;
+  s.last_at = new Date().toISOString();
+  const keep = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (/ratelimit|retry-after/i.test(k)) keep[k] = v;
+  }
+  if (Object.keys(keep).length) s.rate_headers = keep;
+}
+
+async function usageReport() {
+  let openrouterLive = null;
+  const or = PROVIDERS.find((p) => p.name === "openrouter");
+  if (or.key) {
+    try {
+      const r = await fetch("https://openrouter.ai/api/v1/key", {
+        headers: { Authorization: `Bearer ${or.key}` },
+      });
+      const j = await r.json();
+      const d = j.data || {};
+      openrouterLive = {
+        is_free_tier: d.is_free_tier ?? null,
+        limit: d.limit ?? null,
+        limit_remaining: d.limit_remaining ?? null,
+        usage: d.usage ?? null,
+        rate_limit: d.rate_limit ?? null,
+      };
+    } catch {
+      openrouterLive = { error: "could not reach OpenRouter" };
+    }
+  }
+  return {
+    day_utc: stats.day,
+    gateway_started_at: stats.started_at,
+    note: "Counts are since the gateway last woke up (free Render sleeps). Provider limits below are the known free-tier caps.",
+    providers: PROVIDERS.map((p) => ({
+      name: p.name,
+      configured: Boolean(p.key),
+      models: p.models,
+      ...stats.providers[p.name],
+    })),
+    known_free_limits: {
+      gemini: "Flash-Lite ~500 req/day, Gemma ~14,400 req/day (per project)",
+      groq: "Chat 1,000 req/day + 200k tokens/day; Whisper 2,000 req/day",
+      openrouter: "Free models 50 req/day (20/min)",
+    },
+    openrouter_live: openrouterLive,
+  };
+}
+
+const DASHBOARD_HTML = `<!doctype html><html lang="bn"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Master API — Limit Dashboard</title>
+<style>body{font-family:system-ui,sans-serif;background:#0f1420;color:#e8ecf4;margin:0;padding:20px}
+.card{background:#1a2133;border:1px solid #2a3350;border-radius:14px;padding:16px;margin:12px 0}
+input{width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid #2a3350;background:#0f1420;color:#fff}
+button{margin-top:10px;padding:12px 20px;border:0;border-radius:10px;background:#4f7cff;color:#fff;font-weight:700;cursor:pointer}
+.big{font-size:28px;font-weight:800}.muted{color:#93a0b8;font-size:13px}pre{white-space:pre-wrap;word-break:break-word}</style></head>
+<body><h2>Master API — Limit Dashboard</h2>
+<p class="muted">Master key দিন (Render → ielts-master-api → Environment → MASTER_API_KEY)। Key শুধু আপনার browser-এ থাকে।</p>
+<input id="k" type="password" placeholder="sk-...">
+<button onclick="load()">Limit দেখুন</button>
+<div id="out"></div>
+<script>
+const saved=sessionStorage.getItem('mk'); if(saved) document.getElementById('k').value=saved;
+async function load(){
+ const k=document.getElementById('k').value.trim(); sessionStorage.setItem('mk',k);
+ const out=document.getElementById('out'); out.innerHTML='<p>লোড হচ্ছে…</p>';
+ try{
+  const r=await fetch('/v1/usage',{headers:{Authorization:'Bearer '+k}});
+  const j=await r.json();
+  if(!r.ok){out.innerHTML='<div class="card">ভুল master key বা error: '+(j.error?.message||r.status)+'</div>';return;}
+  let h='<p class="muted">আজ (UTC): '+j.day_utc+' · Gateway জেগেছে: '+j.gateway_started_at+'</p>';
+  for(const p of j.providers){
+    h+='<div class="card"><div class="big">'+p.name+'</div>'
+      +'<div>Key বসানো: '+(p.configured?'✅ হ্যাঁ':'❌ না')+'</div>'
+      +'<div>আজ ব্যবহার: <b>'+p.today+'</b> · সফল: '+p.success+' · ব্যর্থ: '+p.failed+'</div>'
+      +'<div class="muted">Free limit: '+(j.known_free_limits[p.name]||'')+'</div>'
+      +(p.last_status?'<div class="muted">শেষ status: '+p.last_status+' · '+p.last_at+'</div>':'')
+      +(Object.keys(p.rate_headers||{}).length?'<pre>'+JSON.stringify(p.rate_headers,null,2)+'</pre>':'')
+      +'</div>';
+  }
+  if(j.openrouter_live) h+='<div class="card"><b>OpenRouter live</b><pre>'+JSON.stringify(j.openrouter_live,null,2)+'</pre></div>';
+  h+='<p class="muted">'+j.note+'</p>';
+  out.innerHTML=h;
+ }catch(e){out.innerHTML='<div class="card">Error: '+e.message+'</div>';}
+}
+if(saved) load();
+</script></body></html>`;
+
 // ---- tiny per-IP rate limit (protects the free quotas) ----
 const hits = new Map();
 function rateLimited(ip) {
@@ -115,6 +227,7 @@ async function callProvider(provider, model, payload) {
     } catch {
       /* non-JSON upstream */
     }
+    record(provider.name, r.status, Object.fromEntries(r.headers.entries()));
     return { status: r.status, json, text };
   } finally {
     clearTimeout(timer);
@@ -200,6 +313,7 @@ async function transcriptions(req, res) {
     },
     body,
   });
+  record("groq", r.status, Object.fromEntries(r.headers.entries()));
   const text = await r.text();
   res.writeHead(r.status, {
     "Content-Type": r.headers.get("content-type") || "application/json",
@@ -213,6 +327,10 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, "http://localhost");
   try {
     if (req.method === "OPTIONS") return send(res, 204, {});
+    if (req.method === "GET" && url.pathname === "/dashboard") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      return res.end(DASHBOARD_HTML);
+    }
     if (url.pathname === "/" || url.pathname === "/health") {
       return send(res, 200, {
         ok: true,
@@ -233,6 +351,9 @@ const server = http.createServer(async (req, res) => {
     }
     if (!authorized(req)) {
       return send(res, 401, { error: { message: "Invalid master API key" } });
+    }
+    if (req.method === "GET" && url.pathname === "/v1/usage") {
+      return send(res, 200, await usageReport());
     }
     if (req.method === "GET" && url.pathname === "/v1/models") {
       return send(res, 200, {

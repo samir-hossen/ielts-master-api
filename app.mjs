@@ -394,7 +394,7 @@ async function geminiSpeech(input) {
       method: "POST",
       headers: { "x-goog-api-key": gemini.key, "Content-Type": "application/json" },
       body: JSON.stringify({
-        contents: [{ parts: [{ text: `Say in a warm, natural British examiner voice: ${input}` }] }],
+        contents: [{ parts: [{ text: `Say in a warm British examiner voice at a natural, brisk conversational pace, about 155 words per minute, not slow: ${input}` }] }],
         generationConfig: {
           responseModalities: ["AUDIO"],
           speechConfig: {

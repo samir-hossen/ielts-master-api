@@ -75,6 +75,18 @@ const chatJson = await chat.json();
 check("gemini 429 -> falls back to groq", chat.status === 200 && chatJson.gateway_provider === "groq");
 check("answer content passes through", chatJson.choices?.[0]?.message?.content === "fallback works");
 
+const usage = await (
+  await fetch("http://127.0.0.1:4411/v1/usage", {
+    headers: { Authorization: "Bearer sk-test-master" },
+  })
+).json();
+const groqStats = usage.providers.find((p) => p.name === "groq");
+const geminiStats = usage.providers.find((p) => p.name === "gemini");
+check("usage counts groq success + gemini failures", groqStats.success === 1 && geminiStats.failed === 2);
+
+const dash = await fetch("http://127.0.0.1:4411/dashboard");
+check("dashboard page serves", dash.status === 200 && (await dash.text()).includes("Limit Dashboard"));
+
 gw.kill();
 gemini.server.close();
 groq.server.close();

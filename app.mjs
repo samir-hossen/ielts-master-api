@@ -367,43 +367,106 @@ const TTS_URL =
 const TTS_MODEL = process.env.GROQ_TTS_MODEL || "canopylabs/orpheus-v1-english";
 const TTS_VOICE = process.env.GROQ_TTS_VOICE || "diana";
 
+function wavWrap(pcm, sampleRate = 24000) {
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write("WAVEfmt ", 8);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); // PCM
+  header.writeUInt16LE(1, 22); // mono
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(sampleRate * 2, 28);
+  header.writeUInt16LE(2, 32);
+  header.writeUInt16LE(16, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
+}
+
+async function geminiSpeech(input) {
+  const gemini = PROVIDERS.find((p) => p.name === "gemini");
+  if (!gemini?.key) return null;
+  const model = process.env.GEMINI_TTS_MODEL || "gemini-2.5-flash-preview-tts";
+  const r = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
+    {
+      method: "POST",
+      headers: { "x-goog-api-key": gemini.key, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: `Say in a warm, natural British examiner voice: ${input}` }] }],
+        generationConfig: {
+          responseModalities: ["AUDIO"],
+          speechConfig: {
+            voiceConfig: { prebuiltVoiceConfig: { voiceName: "Kore" } },
+          },
+        },
+      }),
+    }
+  );
+  record("gemini", r.status, Object.fromEntries(r.headers.entries()));
+  if (!r.ok) return null;
+  const data = await r.json();
+  const b64 =
+    data?.candidates?.[0]?.content?.parts?.find((p) => p.inlineData)?.inlineData?.data;
+  if (!b64) return null;
+  return wavWrap(Buffer.from(b64, "base64"));
+}
+
 async function speech(req, res) {
-  const groq = PROVIDERS.find((p) => p.name === "groq");
-  if (!groq?.key) {
-    return send(res, 503, { error: { message: "Groq key is not set (needed for voice)" } });
-  }
   const raw = await readBody(req, 64 * 1024);
   const body = JSON.parse(raw.toString("utf8") || "{}");
-  const input = String(body.input || "").slice(0, 200);
+  const input = String(body.input || "").slice(0, 500);
   if (!input) return send(res, 400, { error: { message: "input is required" } });
-  const r = await fetch(TTS_URL, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${groq.key}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: TTS_MODEL,
-      voice: body.voice || TTS_VOICE,
-      input,
-      response_format: "wav",
-    }),
-  });
-  record("groq", r.status, Object.fromEntries(r.headers.entries()));
-  if (!r.ok) {
-    const text = await r.text();
-    return send(res, r.status, {
-      error: { message: `Groq TTS failed (${r.status}): ${text.slice(0, 300)}` },
-    });
+
+  // 1) Groq Orpheus (needs one-time terms acceptance in the Groq console)
+  const groq = PROVIDERS.find((p) => p.name === "groq");
+  if (groq?.key) {
+    try {
+      const r = await fetch(TTS_URL, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${groq.key}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model: TTS_MODEL,
+          voice: body.voice || TTS_VOICE,
+          input: input.slice(0, 200),
+          response_format: "wav",
+        }),
+      });
+      record("groq", r.status, Object.fromEntries(r.headers.entries()));
+      if (r.ok) {
+        const audio = Buffer.from(await r.arrayBuffer());
+        res.writeHead(200, {
+          "Content-Type": "audio/wav",
+          "Content-Length": audio.length,
+          "Access-Control-Allow-Origin": "*",
+          "X-Gateway-Provider": "groq-orpheus",
+        });
+        return res.end(audio);
+      }
+    } catch {}
   }
-  const audio = Buffer.from(await r.arrayBuffer());
-  res.writeHead(200, {
-    "Content-Type": "audio/wav",
-    "Content-Length": audio.length,
-    "Access-Control-Allow-Origin": "*",
-    "X-Gateway-Provider": "groq-orpheus",
+
+  // 2) Gemini TTS fallback
+  const audio = await geminiSpeech(input).catch(() => null);
+  if (audio) {
+    res.writeHead(200, {
+      "Content-Type": "audio/wav",
+      "Content-Length": audio.length,
+      "Access-Control-Allow-Origin": "*",
+      "X-Gateway-Provider": "gemini-tts",
+    });
+    return res.end(audio);
+  }
+  return send(res, 502, {
+    error: {
+      message:
+        "Voice failed on Groq and Gemini. Groq Orpheus may need terms acceptance at console.groq.com.",
+    },
   });
-  res.end(audio);
 }
 
 const server = http.createServer(async (req, res) => {

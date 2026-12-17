@@ -1,0 +1,1 @@
+{"description":"One master API key in front of free Gemini + Groq + OpenRouter, with automatic fallback. Built for the IELTS practice app.","engines":{"node":">=18"},"name":"master-api-gateway","private":true,"scripts":{"start":"node app.mjs","test":"node test.mjs"},"type":"module","version":"1.0.0"}
